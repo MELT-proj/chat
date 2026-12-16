@@ -109,6 +109,28 @@ def test_empty_message_rejected() -> None:
         history_to_turns({"text": "  ", "files": []}, [], "", SAMPLING_RATE, MAX_SECONDS)
 
 
+def test_new_message_none_text_rejected_as_empty() -> None:
+    """A new message with ``text=None`` and no files is empty, not ``"None"``."""
+    with pytest.raises(BackendInputError, match="empty"):
+        history_to_turns({"text": None, "files": []}, [], "", SAMPLING_RATE, MAX_SECONDS)
+
+
+def test_history_none_text_item_does_not_inject_none() -> None:
+    """A history text item with ``text=None`` contributes no text (never ``"None"``)."""
+    history = [{"role": "user", "content": [{"type": "text", "text": None}]}]
+    turns = history_to_turns({"text": "hi", "files": []}, history, "", SAMPLING_RATE, MAX_SECONDS)
+    assert [(t.role, t.text) for t in turns] == [("user", "hi")]
+    assert all("None" not in t.text for t in turns)
+
+
+def test_history_none_text_value_does_not_inject_none() -> None:
+    """An untyped history item ``{"text": None}`` contributes no text either."""
+    history = [{"role": "assistant", "content": [{"text": None}]}]
+    turns = history_to_turns({"text": "hi", "files": []}, history, "", SAMPLING_RATE, MAX_SECONDS)
+    assert [(t.role, t.text) for t in turns] == [("user", "hi")]
+    assert all("None" not in t.text for t in turns)
+
+
 def test_non_audio_file_rejected(not_audio_txt: Path) -> None:
     """A non-audio upload is rejected naming the file, never replied to without it."""
     with pytest.raises(BackendInputError, match=re.escape(not_audio_txt.name)):

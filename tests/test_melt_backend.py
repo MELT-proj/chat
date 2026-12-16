@@ -424,6 +424,48 @@ def test_generate_beams_yields_once_without_streamer() -> None:
     assert chunks == ["hi"]
 
 
+def test_generate_unrelated_index_error_propagates() -> None:
+    """An unrelated IndexError propagates unchanged, not as a context overflow."""
+    from types import SimpleNamespace
+
+    import torch
+
+    class FakeBrokenModel:
+        """Fake model raising a generic indexing bug from generate()."""
+
+        dtype = torch.float32
+        config = SimpleNamespace(audio_token_id=128000)
+
+        def generate(self, **kwargs):
+            """Raise a generic tuple-indexing bug."""
+            raise IndexError("tuple index out of range")
+
+    backend = _text_only_backend(FakeBrokenModel())
+    with pytest.raises(IndexError, match="tuple index out of range"):
+        list(backend.generate([Turn("user", "hi")], GenerationParams(max_new_tokens=8, num_beams=2)))
+
+
+def test_generate_overflow_index_error_converts_to_clear_hint() -> None:
+    """A position-embedding IndexError becomes BackendInputError with the clear hint."""
+    from types import SimpleNamespace
+
+    import torch
+
+    class FakeOverflowModel:
+        """Fake model raising a PyTorch position-embedding overflow."""
+
+        dtype = torch.float32
+        config = SimpleNamespace(audio_token_id=128000)
+
+        def generate(self, **kwargs):
+            """Raise an embedding index-out-of-range at a position."""
+            raise IndexError("index out of range in self at position 5000")
+
+    backend = _text_only_backend(FakeOverflowModel())
+    with pytest.raises(BackendInputError, match="clear the conversation"):
+        list(backend.generate([Turn("user", "hi")], GenerationParams(max_new_tokens=8, num_beams=2)))
+
+
 # --- opt-in CPU integration -------------------------------------------------
 
 

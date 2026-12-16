@@ -78,7 +78,7 @@ def _new_message_parts(message: dict) -> tuple[str, list[object]]:
         return message, []
     text = message.get("text", "")
     if not isinstance(text, str):
-        text = str(text)
+        text = ""
     files = [f for f in (message.get("files") or []) if f is not None and f != ""]
     return text, list(files)
 
@@ -138,7 +138,8 @@ def _dict_content_part(item: dict) -> tuple[list[str], list[object]]:
     """Classify one dict content item as text, file, or (ignored) component."""
     kind = item.get("type")
     if kind == "text":
-        return [str(item.get("text", ""))], []
+        text = item.get("text", "")
+        return [text if isinstance(text, str) else ""], []
     if kind == "file":
         return [], [item.get("file", item)]
     if kind == "component":
@@ -148,7 +149,8 @@ def _dict_content_part(item: dict) -> tuple[list[str], list[object]]:
     if "file" in item:
         return [], [item["file"]]
     if "text" in item:
-        return [str(item["text"])], []
+        text = item["text"]
+        return [text if isinstance(text, str) else ""], []
     return [], []
 
 

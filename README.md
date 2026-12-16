@@ -49,27 +49,45 @@ The installed set (verified 2026-12-16): torch 2.9.1+cu126, transformers
 5.16.1, flash-attn 2.8.3, gradio 6.33.1, einops 0.8.2, soundfile, soxr, numpy,
 PyYAML; `melt-chat` itself installed editable (`.[melt,dev]`).
 
-Notes from the actual install on nyx, if the plain command fails on the
-PyTorch index:
+Known-good install, in order. First create the venv and relocate its base
+Python onto scratch as shown above (`uv venv --python 3.12.9
+/mnt/scratch-artemis/giuseppe/venvs/melt-chat`, then the relocation steps),
+then run this block from the repo root:
+
+```bash
+export UV_CACHE_DIR=${UV_CACHE_DIR:-/mnt/scratch-artemis/giuseppe/.cache/uv}
+export VIRTUAL_ENV=/mnt/scratch-artemis/giuseppe/venvs/melt-chat
+mkdir -p /mnt/scratch-artemis/giuseppe/wheelhouse
+curl -fL -o /mnt/scratch-artemis/giuseppe/wheelhouse/torch-2.9.1+cu126-cp312-cp312-manylinux_2_28_x86_64.whl \
+  https://download.pytorch.org/whl/cu126/torch-2.9.1%2Bcu126-cp312-cp312-manylinux_2_28_x86_64.whl
+uv pip install /mnt/scratch-artemis/giuseppe/wheelhouse/torch-2.9.1+cu126-cp312-cp312-manylinux_2_28_x86_64.whl
+curl -fL -o /mnt/scratch-artemis/giuseppe/wheelhouse/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl \
+  https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3%2Bcu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+uv pip install /mnt/scratch-artemis/giuseppe/wheelhouse/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl einops
+uv pip install -e '.[melt,dev]'
+```
+
+Why the torch and flash-attn wheels are fetched with `curl` first:
 
 - uv could not fetch `torch` metadata from `download-r2.pytorch.org` (blocked
-  by the proxy: "tunnel error: unsuccessful"), although `download.pytorch.org`
-  itself was reachable with `curl`. The torch wheel was therefore fetched with
-  `curl` from `https://download.pytorch.org/whl/cu126/torch-2.9.1%2Bcu126-cp312-cp312-manylinux_2_28_x86_64.whl`
-  into `/mnt/scratch-artemis/giuseppe/wheelhouse/` and installed from the local
-  file (`uv pip install <wheel>`); the remaining packages came from PyPI
-  (`uv pip install -e '.[dev]' transformers==5.16.1 einops`, for example). The
-  resulting torch is `2.9.1+cu126`, as pinned in `pyproject.toml`.
-- flash-attn 2.8.3 was installed from the prebuilt GitHub wheel
+  by the proxy: "tunnel error: unsuccessful"), although
+  `download.pytorch.org` itself was reachable with `curl`. So torch
+  (2.9.1+cu126, as pinned in `pyproject.toml`) is installed first from the
+  local wheel in `/mnt/scratch-artemis/giuseppe/wheelhouse/`. With torch
+  already installed, the final `uv pip install -e '.[melt,dev]'` from the repo
+  root does not need to fetch torch from the broken PyTorch index; its
+  remaining dependencies come from PyPI.
+- flash-attn 2.8.3 is installed from the prebuilt wheel
   `flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl`
-  (Dao-AILab/flash-attention v2.8.3 release — the same wheel the melteval venv
-  uses; also kept in the wheelhouse above). Never compile flash-attn on a GPU
-  node. Its dependency `einops` (0.8.2) was installed from PyPI alongside.
-  Because flash-attn is installed, profiles do not need
+  from the Dao-AILab/flash-attention v2.8.3 GitHub release (the same wheel
+  the melteval venv uses; also kept in the wheelhouse above). Never compile
+  flash-attn on a GPU node. `einops` is flash-attn's dependency, so it is
+  installed from PyPI in the same `uv pip install` command as the flash-attn
+  wheel. Because flash-attn is installed, profiles do not need
   `attn_implementation: sdpa`.
 
-`melt` itself is not pip-installed; it comes from the training-main checkout
-on `PYTHONPATH` (as in
+`melt` itself is not installed into this venv; it comes from the
+training-main checkout on `PYTHONPATH` (as in
 `/mnt/scratch-artemis/giuseppe/melt-data/pyextras/melt-main/activate`). No
 extra packages beyond torch/transformers/flash-attn were needed to import it
 into this venv:

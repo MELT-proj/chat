@@ -33,6 +33,14 @@ _OVERFLOW_KEYWORDS = (
     "exceeds",
     "exceed",
 )
+# IndexError messages that specifically look like a position-embedding /
+# context overflow (e.g. PyTorch's embedding lookup failing), as opposed to a
+# generic Python indexing bug such as ``tuple index out of range``.
+_INDEX_OVERFLOW_KEYWORDS = (
+    "position",
+    "index out of range in self",
+    "out of bounds",
+)
 
 
 @dataclass(frozen=True)
@@ -272,12 +280,22 @@ def _audio_token_id(processor: object, model: object) -> int | None:
 
 
 def _is_overflow_error(exc: BaseException) -> bool:
-    """Return True if ``exc`` looks like a decoder context overflow."""
-    if isinstance(exc, IndexError):
-        return True
-    if isinstance(exc, (ValueError, RuntimeError)):
+    """Return True if ``exc`` looks like a decoder context overflow.
+
+    ``ValueError``/``RuntimeError`` count only when their message names a
+    position/context/sequence-length limit. ``IndexError`` counts only when
+    its message indicates such an overflow (the shared keywords above, or a
+    PyTorch position-embedding lookup failure such as ``index out of range
+    in self``); an unrelated ``IndexError`` (e.g. ``tuple index out of
+    range``) propagates unchanged rather than being misreported as a
+    too-long prompt.
+    """
+    if isinstance(exc, (ValueError, RuntimeError, IndexError)):
         message = str(exc).lower()
-        return any(keyword in message for keyword in _OVERFLOW_KEYWORDS)
+        if any(keyword in message for keyword in _OVERFLOW_KEYWORDS):
+            return True
+        if isinstance(exc, IndexError):
+            return any(keyword in message for keyword in _INDEX_OVERFLOW_KEYWORDS)
     return False
 
 
