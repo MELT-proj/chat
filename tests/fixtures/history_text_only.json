@@ -1,0 +1,24 @@
+[
+  {
+    "role": "user",
+    "metadata": null,
+    "content": [
+      {
+        "text": "Hello",
+        "type": "text"
+      }
+    ],
+    "options": null
+  },
+  {
+    "role": "assistant",
+    "metadata": null,
+    "content": [
+      {
+        "text": "Hi there.",
+        "type": "text"
+      }
+    ],
+    "options": null
+  }
+]
