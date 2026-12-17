@@ -11,6 +11,15 @@ def test_fondue_profile_loads() -> None:
     assert p["backend"] == "melt" and p["format_config"].endswith("eval_format.yaml")
 
 
+def test_anneal_synth_67000_profile_loads() -> None:
+    """The anneal-synth 67000 profile points at checkpoint-67000 and the Fondue processor/format."""
+    p = load_profile("configs/models/fondue-anneal-synth-67000.yaml", None)
+    assert p["backend"] == "melt"
+    assert p["checkpoint"].endswith("fondue-anneal-keep/checkpoint-67000")
+    assert p["processor"].endswith("Fondue/processor")
+    assert p["format_config"].endswith("eval_format.yaml")
+
+
 def test_backend_flag_without_profile() -> None:
     """A backend name without a profile yields just ``{"backend": name}``."""
     assert load_profile(None, "echo") == {"backend": "echo"}

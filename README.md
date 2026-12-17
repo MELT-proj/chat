@@ -47,7 +47,13 @@ copy it first and point `uv venv --python <copied python3.12>` at the copy.)
 
 The installed set (verified 2026-12-16): torch 2.9.1+cu126, transformers
 5.16.1, flash-attn 2.8.3, gradio 6.33.1, einops 0.8.2, soundfile, soxr, numpy,
-PyYAML; `melt-chat` itself installed editable (`.[melt,dev]`).
+PyYAML, pyarrow; `melt-chat` itself installed editable (`.[melt,dev]`).
+
+An existing venv that predates `pyarrow` is updated with:
+
+```bash
+VIRTUAL_ENV=/mnt/scratch-artemis/giuseppe/venvs/melt-chat UV_CACHE_DIR=/mnt/scratch-artemis/giuseppe/.cache/uv uv pip install pyarrow
+```
 
 Known-good install, in order. First create the venv and relocate its base
 Python onto scratch as shown above (`uv venv --python 3.12.9
