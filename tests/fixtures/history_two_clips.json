@@ -1,0 +1,43 @@
+[
+  {
+    "role": "user",
+    "metadata": null,
+    "content": [
+      {
+        "file": {
+          "path": "__CLIP_A__",
+          "url": null,
+          "size": null,
+          "orig_name": "clip_a.wav",
+          "mime_type": "audio/wav",
+          "is_stream": false,
+          "meta": {
+            "_type": "gradio.FileData"
+          }
+        },
+        "alt_text": null,
+        "type": "file"
+      },
+      {
+        "file": {
+          "path": "__CLIP_B__",
+          "url": null,
+          "size": null,
+          "orig_name": "clip_b.wav",
+          "mime_type": "audio/wav",
+          "is_stream": false,
+          "meta": {
+            "_type": "gradio.FileData"
+          }
+        },
+        "alt_text": null,
+        "type": "file"
+      },
+      {
+        "text": "Transcribe both clips:",
+        "type": "text"
+      }
+    ],
+    "options": null
+  }
+]
