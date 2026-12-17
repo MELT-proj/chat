@@ -2,8 +2,8 @@
 
 The stats and ASR parquet trees are indexed by the same row order as the
 recordings inside a Shar leaf: row ``i`` of both parquet files belongs to the
-cut at global Shar index ``i``. Only tiny row groups are read at a time, so a
-large corpus is never loaded into memory.
+cut at index ``i`` within that leaf's Shar tree. Only tiny row groups are read
+at a time, so a large corpus is never loaded into memory.
 """
 
 import math
@@ -62,13 +62,13 @@ class LoadedSegment:
 
 @dataclass(frozen=True)
 class _Leaf:
-    """A validated leaf: parquet paths, a Shar reader and the aligned row count."""
+    """A cheaply validated leaf: parquet paths, its Shar directory and row count."""
 
     name: str
     dataset: str
     stats_path: Path
     asr_path: Path
-    reader: SharLeaf
+    shar_path: Path
     row_count: int
 
 
@@ -123,35 +123,99 @@ def _read_row(path: Path, row_index: int, columns: tuple[str, ...]) -> dict:
     raise SegmentError(f"row index {row_index} is beyond {path} ({start} rows)")
 
 
+def _index_ok(index: Path) -> bool:
+    """Return whether an ``.idx`` sidecar has a cheaply checkable valid size.
+
+    A usable index holds at least one entry offset plus the final sentinel, so
+    at least two little-endian uint64 values (16 bytes) arranged in whole
+    words. Only ``stat`` is used: the offsets themselves are never read here.
+    """
+    try:
+        size = index.stat().st_size
+    except OSError:
+        return False
+    return size >= 16 and size % 8 == 0
+
+
+def _shard_tags(directory: Path, stem: str, suffix: str) -> set[str]:
+    """Return tags of plain, indexed shards; compressed shards veto the stem.
+
+    This mirrors the filename checks in :class:`SharLeaf` without opening any
+    data or index file, so discovery stays cheap on a large Shar tree.
+    """
+    if any(directory.glob(f"{stem}.*.{suffix}.gz")):
+        return set()
+    tags: set[str] = set()
+    for path in directory.glob(f"{stem}.*.{suffix}"):
+        parts = path.name.split(".")
+        if (
+            len(parts) == 3
+            and parts[0] == stem
+            and parts[2] == suffix
+            and parts[1].isdigit()
+            and _index_ok(path.with_name(path.name + ".idx"))
+        ):
+            tags.add(parts[1])
+    return tags
+
+
+def _has_indexed_shards(directory: Path) -> bool:
+    """Return whether ``directory`` passes the cheap checks for a plain Shar leaf."""
+    try:
+        if not directory.is_dir():
+            return False
+        cuts = _shard_tags(directory, "cuts", "jsonl")
+        recordings = _shard_tags(directory, "recording", "tar")
+    except OSError:
+        return False
+    return bool(cuts) and cuts == recordings
+
+
+def _leaf_for(shar_root: Path, relative: Path, cuts_path: Path, asr_path: Path) -> _Leaf | None:
+    """Return a cheaply validated leaf, or ``None`` if it is unusable or unreadable.
+
+    ``SharLeaf`` is deliberately not constructed here: the full ``.idx`` offset
+    arrays are only opened in :meth:`SegmentLibrary.load` for the chosen leaf.
+    A bad footer or an unreadable leaf is skipped rather than breaking discovery.
+    """
+    shar_path = shar_root / relative
+    try:
+        if not _has_indexed_shards(shar_path):
+            return None
+        row_count = min(_count_rows(cuts_path), _count_rows(asr_path))
+        if row_count <= 0:
+            return None
+    except (SharError, OSError, pa.ArrowException, ValueError):
+        return None
+    return _Leaf(
+        name=relative.as_posix(),
+        dataset=relative.parts[0],
+        stats_path=cuts_path,
+        asr_path=asr_path,
+        shar_path=shar_path,
+        row_count=row_count,
+    )
+
+
 def _build_leaves(shar_root: Path, stats_root: Path, asr_root: Path) -> dict[str, list[_Leaf]]:
-    """Discover leaves that have aligned stats, ASR and a valid indexed Shar leaf."""
+    """Discover leaves that have aligned stats, ASR and a cheaply valid Shar leaf."""
     leaves: dict[str, list[_Leaf]] = {}
     if not stats_root.is_dir():
         return leaves
-    for cuts_path in sorted(stats_root.glob("**/cuts.parquet")):
+    try:
+        cuts_paths = sorted(stats_root.glob("**/cuts.parquet"))
+    except OSError:
+        return leaves
+    for cuts_path in cuts_paths:
         relative = cuts_path.parent.relative_to(stats_root)
         if relative == Path("."):
             continue
         asr_path = asr_root / relative / "asr_wer.parquet"
         if not asr_path.is_file():
             continue
-        try:
-            reader = SharLeaf(shar_root / relative)
-        except SharError:
-            continue
-        row_count = min(_count_rows(cuts_path), _count_rows(asr_path))
-        if row_count <= 0:
-            continue
-        dataset = relative.parts[0]
-        leaf = _Leaf(
-            name=relative.as_posix(),
-            dataset=dataset,
-            stats_path=cuts_path,
-            asr_path=asr_path,
-            reader=reader,
-            row_count=row_count,
-        )
-        leaves.setdefault(dataset, []).append(leaf)
+        leaf = _leaf_for(shar_root, relative, cuts_path, asr_path)
+        if leaf is not None:
+            leaves.setdefault(leaf.dataset, []).append(leaf)
     return leaves
 
 
@@ -215,6 +279,7 @@ class SegmentLibrary:
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
         last_reason = "no eligible rows"
+        readers: dict[str, SharLeaf] = {}
 
         for _ in range(_MAX_ATTEMPTS):
             leaf = self._rng.choice(candidates)
@@ -248,8 +313,15 @@ class SegmentLibrary:
                 raise SegmentError(
                     f"cut id mismatch in {leaf.name} row {row_index}: stats {stats_cut!r} != ASR {asr_cut!r}"
                 )
+            reader = readers.get(leaf.name)
+            if reader is None:
+                try:
+                    reader = SharLeaf(leaf.shar_path)
+                except (SharError, OSError) as exc:
+                    raise SegmentError(f"could not open Shar leaf {leaf.name}: {exc}") from exc
+                readers[leaf.name] = reader
             try:
-                shar_cut = _text(leaf.reader.read_cut(row_index).get("id"))
+                shar_cut = _text(reader.read_cut(row_index).get("id"))
             except SharError as exc:
                 raise SegmentError(f"could not read cut at row {row_index} in {leaf.name}: {exc}") from exc
             if shar_cut != stats_cut:
@@ -272,7 +344,7 @@ class SegmentLibrary:
             )
 
             try:
-                member_name, data = leaf.reader.read_recording(row_index)
+                member_name, data = reader.read_recording(row_index)
             except SharError as exc:
                 raise SegmentError(f"could not read recording for cut {stats_cut}: {exc}") from exc
             suffix = Path(member_name).suffix or ".bin"

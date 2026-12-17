@@ -13,8 +13,11 @@ import pyarrow.parquet as pq
 import pytest
 import soundfile as sf
 
+import meltchat.segments as segments_module
+import meltchat.shar as shar_module
 from meltchat.audio import load_audio
 from meltchat.segments import Segment, SegmentError, SegmentLibrary
+from meltchat.shar import SharLeaf
 
 STATS_COLUMNS = ["cut_id", "dataset", "language", "split", "duration_sec", "text"]
 ASR_COLUMNS = ["cut_id", "asr_status", "asr_model", "asr_wer", "asr_cer"]
@@ -149,6 +152,63 @@ def test_datasets_lists_only_eligible_datasets(tmp_path: Path) -> None:
     _add_leaf(tmp_path, "ds_gz/train/leaf0", [_row("g-0", dataset="ds_gz")], indexed=False)
     _add_leaf(tmp_path, "ds_noasr/train/leaf0", [_row("n-0", dataset="ds_noasr")], with_asr=False)
     assert _library(tmp_path).datasets() == ["ds_a", "ds_b"]
+
+
+def test_datasets_is_lazy_and_load_uses_shar_leaf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """datasets() never constructs SharLeaf nor reads full indexes; load() does both."""
+    _add_leaf(tmp_path, "ds_a/leaf0", [_row("a-0")])
+    real_leaf = segments_module.SharLeaf
+    real_read_shard = shar_module._read_shard
+
+    def _forbidden(path: object) -> object:
+        """Fail if discovery touches the expensive Shar reader."""
+        raise AssertionError(f"full Shar index read during discovery: {path}")
+
+    monkeypatch.setattr(segments_module, "SharLeaf", _forbidden)
+    monkeypatch.setattr(shar_module, "_read_shard", _forbidden)
+    library = _library(tmp_path)
+    assert library.datasets() == ["ds_a"]
+
+    opened: list[Path] = []
+
+    def _tracking(path: str | Path) -> SharLeaf:
+        """Record which Shar leaf load opens, then delegate to the real reader."""
+        opened.append(Path(path))
+        return real_leaf(path)
+
+    monkeypatch.setattr(segments_module, "SharLeaf", _tracking)
+    monkeypatch.setattr(shar_module, "_read_shard", real_read_shard)
+    result = library.load("ds_a", tmp_path / "dest", sampling_rate=16000, max_seconds=None)
+    assert result.segment.cut_id == "a-0"
+    assert opened == [tmp_path / "shar" / "ds_a" / "leaf0"]
+
+
+def test_datasets_skips_corrupt_and_unreadable_leaves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad parquet footer, an unreadable footer or an empty .idx skips only its leaf."""
+    _add_leaf(tmp_path, "ds_ok/leaf0", [_row("ok-0", dataset="ds_ok")])
+    _add_leaf(tmp_path, "ds_corrupt/leaf0", [_row("c-0", dataset="ds_corrupt")])
+    _add_leaf(tmp_path, "ds_unreadable/leaf0", [_row("u-0", dataset="ds_unreadable")])
+    _add_leaf(tmp_path, "ds_bad_idx/leaf0", [_row("i-0", dataset="ds_bad_idx")])
+    shar_root, stats_root, _asr_root = _roots(tmp_path)
+    (stats_root / "ds_corrupt/leaf0/cuts.parquet").write_bytes(b"not a parquet file")
+    for index in (shar_root / "ds_bad_idx/leaf0").glob("*.idx"):
+        index.write_bytes(b"")
+    unreadable = stats_root / "ds_unreadable/leaf0/cuts.parquet"
+    real_count_rows = segments_module._count_rows
+
+    def _count_rows(path: Path) -> int:
+        """Simulate an unreadable footer for one leaf only."""
+        if path == unreadable:
+            raise OSError("simulated unreadable parquet")
+        return real_count_rows(path)
+
+    monkeypatch.setattr(segments_module, "_count_rows", _count_rows)
+    library = _library(tmp_path)
+    assert library.datasets() == ["ds_ok"]
+    result = library.load("ds_ok", tmp_path / "dest", sampling_rate=16000, max_seconds=None)
+    assert result.segment.cut_id == "ok-0"
 
 
 def test_load_returns_metadata_wav_and_decoded_audio(tmp_path: Path) -> None:

@@ -45,9 +45,10 @@ copy it first and point `uv venv --python <copied python3.12>` at the copy.)
 
 ### Packages: the torch wheel workaround, and flash-attn
 
-The installed set (verified 2026-12-16): torch 2.9.1+cu126, transformers
-5.16.1, flash-attn 2.8.3, gradio 6.33.1, einops 0.8.2, soundfile, soxr, numpy,
-PyYAML, pyarrow; `melt-chat` itself installed editable (`.[melt,dev]`).
+The installed set (verified 2026-12-17, after adding `pyarrow`): torch
+2.9.1+cu126, transformers 5.16.1, flash-attn 2.8.3, gradio 6.33.1, einops
+0.8.2, soundfile, soxr, numpy, PyYAML, pyarrow; `melt-chat` itself installed
+editable (`.[melt,dev]`).
 
 An existing venv that predates `pyarrow` is updated with:
 
@@ -210,7 +211,9 @@ The chat UI has a right-hand "Local audio segments" side panel for sampling
 real clips from the local Shar tree. It contains:
 
 - a **Dataset** dropdown starting at `Any dataset` plus every discovered
-  dataset (only datasets with usable leaves appear);
+  dataset (only datasets with usable leaves appear). Currently 10 of the 11
+  families with mirrored ASR parquet appear; `instructs2s200k` is excluded
+  because its cuts shards are gz-only, with no indexed plain Shar leaf;
 - a **Load random segment** button;
 - an audio player previewing the loaded clip;
 - a metadata block showing dataset, language, split, duration, cut id, the

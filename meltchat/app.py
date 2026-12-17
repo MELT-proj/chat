@@ -24,12 +24,11 @@ Gradio 6.33 notes (checked against the installed package):
 """
 
 import math
-import os
-import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import gradio as gr
+from gradio.utils import get_upload_folder
 
 from meltchat.backends.base import Backend, BackendInputError
 from meltchat.conversation import GenerationParams
@@ -193,7 +192,9 @@ def build_app(
     """
     segments = segments or SegmentLibrary()
     dataset_choices = ["Any dataset", *segments.datasets()]
-    temp_dir = Path(os.environ.get("GRADIO_TEMP_DIR") or tempfile.gettempdir()) / "meltchat-segments"
+    # get_upload_folder() honours GRADIO_TEMP_DIR when set and otherwise returns
+    # Gradio's own upload folder, so staged WAVs are always served by the app.
+    temp_dir = Path(get_upload_folder()) / "meltchat-segments"
 
     presets = backend.presets()
     description = backend.describe()

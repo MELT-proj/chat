@@ -7,13 +7,13 @@ state) via the ``live_echo_app`` fixture.
 """
 
 import json
-import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
 
 import gradio as gr
 import pytest
+from gradio.utils import get_upload_folder
 from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
 
@@ -127,15 +127,16 @@ def echo() -> EchoBackend:
 
 
 @pytest.fixture
-def live_echo_app(tmp_path: Path):
+def live_echo_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Launch ``build_app(EchoBackend({}), GenerationParams())`` on a free port.
 
     Yields the server URL; the server is closed after the test. A no-data
-    segment library keeps the fixture away from real cluster data.
+    segment library keeps the fixture away from real cluster data, and the
+    scratch temp dir is restored after the test.
     """
     tmp_dir = Path("/mnt/scratch-artemis/giuseppe/melt-chat/gradio-tmp")
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("GRADIO_TEMP_DIR", str(tmp_dir))
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_dir))
     port = find_free_port()
     ui = build_app(EchoBackend({}), GenerationParams(), segments=_no_data_segments(tmp_path))
     ui.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True)
@@ -427,11 +428,36 @@ def test_e2e_two_turns_each_with_audio_clip(
     assert second["turns"][2] == {"role": "user", "text": "Now the other one:", "audio_seconds": [2.0]}
 
 
-def test_e2e_load_random_event_attaches_to_textbox(wav_16k_mono_1s: Path) -> None:
+def test_build_app_segment_temp_dir_uses_gradio_upload_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Staged WAVs follow Gradio's served upload folder, with or without the env var."""
+    import meltchat.app as app_module
+
+    captured: list[Path] = []
+    real_loader = app_module.make_segment_loader
+
+    def _capture(backend: object, segments: object, temp_dir: str | Path) -> object:
+        """Record the temp dir build_app passes to the side-panel handler."""
+        captured.append(Path(temp_dir))
+        return real_loader(backend, segments, temp_dir)
+
+    monkeypatch.setattr(app_module, "make_segment_loader", _capture)
+    monkeypatch.delenv("GRADIO_TEMP_DIR", raising=False)
+    build_app(EchoBackend({}), GenerationParams(), segments=_FakeSegmentLibrary())
+    assert captured == [Path(get_upload_folder()) / "meltchat-segments"]
+
+    scratch = Path("/mnt/scratch-artemis/giuseppe/melt-chat/gradio-tmp")
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(scratch))
+    build_app(EchoBackend({}), GenerationParams(), segments=_FakeSegmentLibrary())
+    assert captured[-1] == scratch / "meltchat-segments"
+
+
+def test_e2e_load_random_event_attaches_to_textbox(
+    wav_16k_mono_1s: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The load_random endpoint returns text, an attached clip and metadata."""
     scratch = Path("/mnt/scratch-artemis/giuseppe/melt-chat/gradio-tmp")
     scratch.mkdir(parents=True, exist_ok=True)
-    os.environ["GRADIO_TEMP_DIR"] = str(scratch)
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(scratch))
     staging = scratch / "e2e-segment.wav"
     shutil.copyfile(wav_16k_mono_1s, staging)
 
