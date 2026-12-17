@@ -8,6 +8,8 @@ state) via the ``live_echo_app`` fixture.
 
 import json
 import os
+import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import gradio as gr
@@ -16,9 +18,10 @@ from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
 
 from meltchat.__main__ import find_free_port
-from meltchat.app import build_app, make_respond
+from meltchat.app import build_app, make_respond, make_segment_loader
 from meltchat.backends.echo import EchoBackend
 from meltchat.conversation import GenerationParams
+from meltchat.segments import LoadedSegment, Segment, SegmentError, SegmentLibrary
 
 #: Full ``additional_inputs`` values in ``build_app`` order (system prompt first),
 #: matching ``GenerationParams()`` defaults.
@@ -44,6 +47,79 @@ def args_with(**overrides: object) -> tuple:
     return tuple(values[name] for name in _ARG_NAMES)
 
 
+def _no_data_segments(tmp_path: Path) -> SegmentLibrary:
+    """Return a real library whose roots do not exist (no cluster scan)."""
+    return SegmentLibrary(
+        shar_root=tmp_path / "no-shar",
+        stats_root=tmp_path / "no-stats",
+        asr_root=tmp_path / "no-asr",
+    )
+
+
+def _make_segment(**overrides: object) -> Segment:
+    """Return a fully populated segment with optional field overrides."""
+    segment = Segment(
+        dataset="fleurs",
+        language="en",
+        split="test",
+        cut_id="cut-123",
+        duration_sec=2.5,
+        reference="the quick brown fox",
+        asr_model="parakeet-tdt-0.6b-v3",
+        wer=0.125,
+        cer=0.034,
+        leaf="fleurs/en/test/0",
+        row_index=7,
+    )
+    return replace(segment, **overrides)
+
+
+class _FakeSegmentLibrary:
+    """Duck-typed library: records load calls and returns a fixed segment."""
+
+    def __init__(
+        self,
+        loaded: LoadedSegment | None = None,
+        datasets: list[str] | None = None,
+        error: str | None = None,
+    ) -> None:
+        self.loaded = loaded
+        self.dataset_names = list(datasets or [])
+        self.error = error
+        self.calls: list[dict] = []
+
+    def datasets(self) -> list[str]:
+        """Return the configured dataset names."""
+        return list(self.dataset_names)
+
+    def load(
+        self,
+        dataset: str | None,
+        dest_dir: str | Path,
+        *,
+        sampling_rate: int,
+        max_seconds: float | None,
+    ) -> LoadedSegment:
+        """Record the request, then return the fixed segment or raise."""
+        self.calls.append(
+            {
+                "dataset": dataset,
+                "dest_dir": dest_dir,
+                "sampling_rate": sampling_rate,
+                "max_seconds": max_seconds,
+            }
+        )
+        if self.error is not None:
+            raise SegmentError(self.error)
+        assert self.loaded is not None
+        return self.loaded
+
+
+def _blocks_of_type(ui: gr.ChatInterface, name: str) -> list:
+    """Return all blocks of a given class name in a built interface."""
+    return [block for block in ui.blocks.values() if type(block).__name__ == name]
+
+
 @pytest.fixture
 def echo() -> EchoBackend:
     """Return a fresh echo backend (fake; no model)."""
@@ -51,16 +127,17 @@ def echo() -> EchoBackend:
 
 
 @pytest.fixture
-def live_echo_app():
+def live_echo_app(tmp_path: Path):
     """Launch ``build_app(EchoBackend({}), GenerationParams())`` on a free port.
 
-    Yields the server URL; the server is closed after the test.
+    Yields the server URL; the server is closed after the test. A no-data
+    segment library keeps the fixture away from real cluster data.
     """
     tmp_dir = Path("/mnt/scratch-artemis/giuseppe/melt-chat/gradio-tmp")
     tmp_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("GRADIO_TEMP_DIR", str(tmp_dir))
     port = find_free_port()
-    ui = build_app(EchoBackend({}), GenerationParams())
+    ui = build_app(EchoBackend({}), GenerationParams(), segments=_no_data_segments(tmp_path))
     ui.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True)
     try:
         yield f"http://127.0.0.1:{port}"
@@ -138,10 +215,10 @@ def test_build_app_has_no_family_names() -> None:
     assert not any(name in low for name in ("melt", "fondue", "smurf"))
 
 
-def test_build_app_structure_and_defaults() -> None:
+def test_build_app_structure_and_defaults(tmp_path: Path) -> None:
     """``build_app`` wires textbox, examples, accordion and defaults as specified."""
     defaults = GenerationParams(max_new_tokens=7, do_sample=True, temperature=0.3, seed=42)
-    ui = build_app(EchoBackend({}), defaults)
+    ui = build_app(EchoBackend({}), defaults, segments=_no_data_segments(tmp_path))
     assert ui.title == "MELT chat"
     assert "echo backend (fake; no model loaded)" in (ui.description or "")
 
@@ -216,3 +293,165 @@ def test_e2e_empty_message_refused(live_echo_app: str) -> None:
         _predict(client, "", [], *DEFAULT_ARGS)
     payload = _predict(client, "ok", [], *DEFAULT_ARGS)
     assert payload["turns"] == [{"role": "user", "text": "ok", "audio_seconds": []}]
+
+
+def test_make_segment_loader_attaches_clip_and_preserves_text(
+    echo: EchoBackend, wav_16k_mono_1s: Path, tmp_path: Path
+) -> None:
+    """Loading a segment replaces unsent files but keeps the typed text."""
+    library = _FakeSegmentLibrary(loaded=LoadedSegment(_make_segment(), wav_16k_mono_1s))
+    dest_dir = tmp_path / "segments"
+    handler = make_segment_loader(echo, library, dest_dir)
+
+    textbox, audio, meta = handler("fleurs", {"text": "Translate this", "files": ["/old.wav"]})
+
+    assert textbox == {"text": "Translate this", "files": [str(wav_16k_mono_1s)]}
+    assert audio == str(wav_16k_mono_1s)
+    for fragment in (
+        "fleurs",
+        "Language: en",
+        "Split: test",
+        "2.50 s",
+        "Cut ID: cut-123",
+        "ASR `parakeet-tdt-0.6b-v3`",
+        "WER 12.5%",
+        "CER 3.4%",
+        "the quick brown fox",
+    ):
+        assert fragment in meta
+    assert library.calls == [
+        {
+            "dataset": "fleurs",
+            "dest_dir": dest_dir,
+            "sampling_rate": echo.sampling_rate,
+            "max_seconds": echo.max_audio_seconds,
+        }
+    ]
+
+
+def test_make_segment_loader_any_dataset_maps_to_none_and_blank_metrics(
+    echo: EchoBackend, wav_16k_mono_1s: Path, tmp_path: Path
+) -> None:
+    """The 'Any dataset' choice maps to None; a missing WER renders as an em dash."""
+    segment = _make_segment(wer=None, cer=0.034)
+    library = _FakeSegmentLibrary(loaded=LoadedSegment(segment, wav_16k_mono_1s))
+    handler = make_segment_loader(echo, library, tmp_path / "segments")
+
+    textbox, _audio, meta = handler("Any dataset", "typed text")
+
+    assert library.calls[0]["dataset"] is None
+    assert textbox == {"text": "typed text", "files": [str(wav_16k_mono_1s)]}
+    assert "WER —" in meta
+    assert "CER 3.4%" in meta
+    for blank in ("", None):
+        handler(blank, {"text": "", "files": []})
+        assert library.calls[-1]["dataset"] is None
+
+
+def test_make_segment_loader_converts_segment_error_to_gradio_error(
+    echo: EchoBackend, tmp_path: Path
+) -> None:
+    """A ``SegmentError`` surfaces as ``gr.Error`` with the original message."""
+    library = _FakeSegmentLibrary(error="no eligible segment")
+    handler = make_segment_loader(echo, library, tmp_path / "segments")
+
+    with pytest.raises(gr.Error, match="no eligible segment"):
+        handler("fleurs", {"text": "x", "files": []})
+
+
+def test_build_app_adds_segment_sidebar_and_dropdown(tmp_path: Path) -> None:
+    """``build_app`` adds the segment sidebar while keeping the chat structure."""
+    library = _FakeSegmentLibrary(datasets=["fleurs", "librispeech"])
+    ui = build_app(EchoBackend({}), GenerationParams(), segments=library)
+
+    sidebars = _blocks_of_type(ui, "Sidebar")
+    assert len(sidebars) == 1
+    assert sidebars[0].label == "Local audio segments"
+
+    dropdowns = _blocks_of_type(ui, "Dropdown")
+    assert len(dropdowns) == 1
+    assert [choice[1] for choice in dropdowns[0].choices] == ["Any dataset", "fleurs", "librispeech"]
+    assert dropdowns[0].value == "Any dataset"
+
+    buttons = [b for b in _blocks_of_type(ui, "Button") if b.value == "Load random segment"]
+    assert len(buttons) == 1
+
+    audios = _blocks_of_type(ui, "Audio")
+    assert len(audios) == 1
+    assert audios[0].label == "Segment audio"
+    assert audios[0].type == "filepath"
+    assert audios[0].interactive is False
+
+    expected_hint = "Load a random local Shar segment to preview it here."
+    markdowns = [m for m in _blocks_of_type(ui, "Markdown") if m.value == expected_hint]
+    assert len(markdowns) == 1
+
+    # The pre-existing structure assertions still hold with the sidebar present.
+    assert [type(c).__name__ for c in ui.additional_inputs] == [
+        "Textbox",
+        "Checkbox",
+        "Slider",
+        "Slider",
+        "Slider",
+        "Slider",
+        "Slider",
+        "Slider",
+        "Number",
+    ]
+    assert ui.api_name == "chat"
+
+
+def test_build_app_with_no_segment_data_shows_hint(tmp_path: Path) -> None:
+    """With no datasets the sidebar is still present but explains why it is empty."""
+    ui = build_app(EchoBackend({}), GenerationParams(), segments=_no_data_segments(tmp_path))
+
+    sidebars = _blocks_of_type(ui, "Sidebar")
+    assert len(sidebars) == 1
+    dropdowns = _blocks_of_type(ui, "Dropdown")
+    assert [choice[1] for choice in dropdowns[0].choices] == ["Any dataset"]
+    markdowns = [m for m in _blocks_of_type(ui, "Markdown") if m.value == "No local segment data is available."]
+    assert len(markdowns) == 1
+
+
+def test_e2e_two_turns_each_with_audio_clip(
+    live_echo_app: str, wav_16k_mono_1s: Path, wav_48k_stereo_2s: Path
+) -> None:
+    """Each turn can carry its own clip, and turn 1's clip survives into turn 2."""
+    client = Client(live_echo_app)
+    first = _predict(client, "Transcribe:", [wav_16k_mono_1s], *DEFAULT_ARGS)
+    assert first["turns"] == [{"role": "user", "text": "Transcribe:", "audio_seconds": [1.0]}]
+
+    second = _predict(client, "Now the other one:", [wav_48k_stereo_2s], *DEFAULT_ARGS)
+    assert [t["role"] for t in second["turns"]] == ["user", "assistant", "user"]
+    assert second["turns"][0]["audio_seconds"] == [1.0]
+    assert second["turns"][2] == {"role": "user", "text": "Now the other one:", "audio_seconds": [2.0]}
+
+
+def test_e2e_load_random_event_attaches_to_textbox(wav_16k_mono_1s: Path) -> None:
+    """The load_random endpoint returns text, an attached clip and metadata."""
+    scratch = Path("/mnt/scratch-artemis/giuseppe/melt-chat/gradio-tmp")
+    scratch.mkdir(parents=True, exist_ok=True)
+    os.environ["GRADIO_TEMP_DIR"] = str(scratch)
+    staging = scratch / "e2e-segment.wav"
+    shutil.copyfile(wav_16k_mono_1s, staging)
+
+    library = _FakeSegmentLibrary(
+        loaded=LoadedSegment(_make_segment(cut_id="e2e-cut"), staging),
+        datasets=["fleurs"],
+    )
+    port = find_free_port()
+    ui = build_app(EchoBackend({}), GenerationParams(), segments=library)
+    ui.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True)
+    try:
+        client = Client(f"http://127.0.0.1:{port}")
+        result = client.predict("Any dataset", {"text": "typed text", "files": []}, api_name="/load_random")
+        assert len(result) == 3
+        textbox, audio, meta = result
+        assert textbox["text"] == "typed text"
+        assert len(textbox["files"]) == 1
+        assert Path(textbox["files"][0]).exists()
+        assert Path(audio).exists()
+        assert "e2e-cut" in meta
+        assert library.calls[0]["dataset"] is None
+    finally:
+        ui.close()
