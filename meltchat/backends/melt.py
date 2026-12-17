@@ -39,7 +39,6 @@ _OVERFLOW_KEYWORDS = (
 _INDEX_OVERFLOW_KEYWORDS = (
     "position",
     "index out of range in self",
-    "out of bounds",
 )
 
 
@@ -413,14 +412,80 @@ class MELTBackend(Backend):
         dtype = str(getattr(self, "dtype", "") or (getattr(self, "profile", {}) or {}).get("dtype", "bfloat16"))
         return f"melt · {Path(checkpoint).name} · {device} · {dtype}"
 
+    def _multi_clip_model_inputs(self, moved: dict[str, object], clips: list[np.ndarray]) -> dict[str, object]:
+        """Encode each clip separately and merge all clips for the text decoder.
+
+        The model's single-call audio path only supports one audio token per
+        sample: the processor concatenates clips and the model derives a
+        single total frame count. For multi-turn conversations with audio in
+        several turns, each clip is encoded on its own here (keeping the
+        per-clip frame counts) and ``_merge_embeddings`` injects the clips at
+        their placeholders in order. Returns ``model.generate`` inputs carrying
+        merged ``inputs_embeds`` instead of raw ``input_features``.
+        """
+        import torch
+
+        input_ids = moved.get("input_ids")
+        if input_ids is None:
+            raise BackendInputError("processor returned no input_ids for a multi-clip prompt")
+        attention_mask = moved.get("attention_mask")
+        hidden_parts: list[object] = []
+        mask_parts: list[object] = []
+        length_parts: list[object] = []
+        for clip in clips:
+            try:
+                single = self.processor(  # type: ignore[operator]
+                    text=[self.format_spec.audio_token],
+                    audio=[[clip]],
+                    sampling_rate=self.sampling_rate,
+                    return_tensors="pt",
+                )
+            except ValueError as exc:
+                raise BackendInputError(f"could not process the audio/text input: {exc}") from exc
+            features = single["input_features"].to(self.device)
+            if hasattr(self.model, "dtype"):
+                features = features.to(self.model.dtype)  # type: ignore[attr-defined]
+            features_mask = single.get("features_attention_mask")
+            if features_mask is not None:
+                features_mask = features_mask.to(self.device)
+            hidden, out_mask, lengths, _aux = self.model._get_audio_embeddings(  # type: ignore[attr-defined]
+                input_features=features,
+                features_attention_mask=features_mask,
+                output_attentions=False,
+                output_hidden_states=False,
+                return_dict=True,
+            )
+            hidden_parts.append(hidden)
+            mask_parts.append(out_mask)
+            length_parts.append(lengths)
+        encoder_hidden = torch.cat(hidden_parts, dim=1)
+        encoder_mask = torch.cat(mask_parts, dim=1)
+        audio_lengths = torch.cat(length_parts, dim=1)
+        text_embeds = self.model._get_text_embeddings(input_ids)  # type: ignore[attr-defined]
+        inputs_embeds, merged_mask, _labels = self.model._merge_embeddings(  # type: ignore[attr-defined]
+            decoder_input_embs=text_embeds,
+            encoder_hidden_states=encoder_hidden,
+            encoder_outputs_mask=encoder_mask,
+            audio_lengths=audio_lengths,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            labels=None,
+        )
+        return {
+            "input_ids": input_ids,
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": merged_mask,
+        }
+
     def generate(self, turns: list[Turn], params: GenerationParams) -> Iterator[str]:
         """Yield cumulative reply text for ``turns`` under ``params``.
 
         Streams token-by-token (cumulative) when ``num_beams == 1``; with
         ``num_beams > 1`` there is no streamer and the single decoded reply
-        is yielded once. Raises ``BackendInputError`` before generation when
-        the merged audio+text prompt plus ``max_new_tokens`` would exceed the
-        decoder's context, and for over-long clips.
+        is yielded once. Multiple clips across turns are encoded separately
+        and merged in prompt order. Raises ``BackendInputError`` before
+        generation when the merged audio+text prompt plus ``max_new_tokens``
+        would exceed the decoder's context, and for over-long clips.
         """
         import torch
         from transformers import TextIteratorStreamer
@@ -475,12 +540,15 @@ class MELTBackend(Backend):
         if params.seed is not None:
             torch.manual_seed(params.seed)
 
-        generate_kwargs: dict[str, object] = {
-            "input_ids": moved.get("input_ids"),
-            "input_features": moved.get("input_features"),
-            "features_attention_mask": moved.get("features_attention_mask"),
-            "attention_mask": moved.get("attention_mask"),
-        }
+        if len(clips) > 1:
+            generate_kwargs = self._multi_clip_model_inputs(moved, clips)
+        else:
+            generate_kwargs = {
+                "input_ids": moved.get("input_ids"),
+                "input_features": moved.get("input_features"),
+                "features_attention_mask": moved.get("features_attention_mask"),
+                "attention_mask": moved.get("attention_mask"),
+            }
         generate_kwargs.update(params.to_hf_kwargs())
 
         if params.num_beams > 1:

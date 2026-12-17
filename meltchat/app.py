@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import gradio as gr
+from gradio.events import Dependency
 from gradio.utils import get_upload_folder
 
 from meltchat.backends.base import Backend, BackendInputError
@@ -178,6 +179,35 @@ def make_segment_loader(
     return load_segment
 
 
+def _restore_textbox_after_error() -> dict[str, object]:
+    """Return an update restoring the editable message box and submit button."""
+    return gr.update(interactive=True, submit_btn=True, stop_btn=False)
+
+
+def _add_submit_error_recovery(ui: gr.ChatInterface) -> None:
+    """Re-enable the message box when a ChatInterface submit turn fails.
+
+    ``ChatInterface`` clears its textbox (``interactive=False``) and swaps the
+    submit button for the stop button before calling the chat function; its
+    success chain re-enables the box only when the call completes without
+    raising. A visible ``gr.Error`` (for example an over-long clip or a
+    backend refusal) therefore leaves the composer disabled. Every chat submit
+    dependency gets a failure listener that restores the editable box. Must be
+    called inside the ``ui`` Blocks context.
+    """
+    for dep_id, block_fn in list(ui.fns.items()):
+        if getattr(block_fn.fn, "__name__", "") != "_submit_fn":
+            continue
+        Dependency(ui.textbox, {}, dep_id, None).failure(
+            _restore_textbox_after_error,
+            None,
+            [ui.textbox],
+            api_visibility="undocumented",
+            show_progress="hidden",
+            queue=False,
+        )
+
+
 def build_app(
     backend: Backend, defaults: GenerationParams, segments: SegmentLibrary | None = None
 ) -> gr.ChatInterface:
@@ -245,5 +275,6 @@ def build_app(
             outputs=[ui.textbox, segment_audio, segment_meta],
             api_name="load_random",
         )
+        _add_submit_error_recovery(ui)
 
     return ui

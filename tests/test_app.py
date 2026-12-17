@@ -481,3 +481,27 @@ def test_e2e_load_random_event_attaches_to_textbox(
         assert library.calls[0]["dataset"] is None
     finally:
         ui.close()
+
+
+def test_build_app_recovers_textbox_after_submit_errors(tmp_path: Path) -> None:
+    """Every chat submit chain has a failure handler re-enabling the textbox and submit button."""
+    library = _FakeSegmentLibrary()
+    ui = build_app(EchoBackend({}), GenerationParams(), segments=library)
+
+    submit_ids = {
+        dep_id
+        for dep_id, block_fn in ui.fns.items()
+        if getattr(block_fn.fn, "__name__", "") == "_submit_fn"
+    }
+    assert len(submit_ids) >= 1
+    failures = [
+        block_fn
+        for block_fn in ui.fns.values()
+        if block_fn.trigger_only_on_failure and ui.textbox in block_fn.outputs
+    ]
+    assert {block_fn.trigger_after for block_fn in failures} >= submit_ids
+    for block_fn in failures:
+        update = block_fn.fn()
+        assert update["interactive"] is True
+        assert update["submit_btn"] is True
+        assert update["stop_btn"] is False
