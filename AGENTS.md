@@ -25,9 +25,11 @@ module under `meltchat/backends/`, with no change to the UI.
 - `meltchat/backends/echo.py` — `EchoBackend`, a fake backend for UI dev and tests (no torch).
 - `meltchat/backends/melt.py` — `MELTBackend` plus pure helpers (format reader, renderer, length check). The only family module that may import torch/transformers/`melt` at module scope.
 - `meltchat/config.py` — `load_profile()`, `apply_overrides()`: model profile YAML loading and CLI override merging.
+- `meltchat/shar.py` — direct indexed Shar reader (`SharLeaf`, `SharError`): reads cuts and recordings via `.idx` offsets, no lhotse/melteval.
+- `meltchat/segments.py` — `SegmentLibrary`/`Segment`/`LoadedSegment`/`SegmentError`: local Shar stats/ASR parquet sampling and WAV extraction.
 - `meltchat/app.py` — `build_app(backend, defaults) -> gr.ChatInterface`; knows only the `Backend` interface.
 - `meltchat/__main__.py` — CLI; `find_free_port()`; `ready_message()`.
-- `configs/models/` — one profile YAML per checkpoint worth keeping a name for (e.g. `fondue-55167.yaml`).
+- `configs/models/` — one profile YAML per checkpoint worth keeping a name for (e.g. `fondue-55167.yaml`, `fondue-anneal-synth-67000.yaml`).
 - `infra/` — `sites/artemis.sh`, `serve.sbatch`, `submit.sh`, `infra/smoke.sbatch`, `infra/smoke.py`: starting the app inside a SLURM GPU job on artemis.
 - `tests/` — `conftest.py` (tiny generated wavs in `tests/data/`, not committed) and `test_*.py`.
 - `docs/` — design notes worth reading before changing behaviour.
@@ -52,6 +54,7 @@ module under `meltchat/backends/`, with no change to the UI.
 - **Earlier-turn audio is still sent, in order.** An audio clip in an earlier turn is sent on later turns, in order, alongside newer clips.
 - **Long conversations can overflow the decoder's context.** That raises `BackendInputError` with a "clear the conversation" hint before generation, not an OOM or a silently truncated prompt.
 - **Generation defaults:** `max_new_tokens=256, do_sample=False, temperature=0.7, top_p=0.9, top_k=50, repetition_penalty=1.0, num_beams=1, seed=None`.
+- **Local segment rows must stay aligned with Shar.** The stats/ASR parquet row index is the global Shar cut index; the cut id must match across stats, ASR and the Shar cut manifest, or sampling fails visibly. Read only indexed, uncompressed leaves (no lhotse, no melteval), keep `app.py` free of family names, and stage extracted WAVs under `GRADIO_TEMP_DIR` on scratch — never under `$HOME`.
 - **No `--share` flag.** The model is exposed only through an SSH tunnel. Server default host `127.0.0.1`; the SLURM job passes `--host 0.0.0.0`.
 - **Disk.** Check `df -h /mnt/scratch-artemis` before building the venv or adding anything that writes sizeable data.
 

@@ -148,6 +148,27 @@ def test_no_chat_template_uses_last_user_turn_only(tok: object) -> None:
 
 
 @needs_proc
+def test_text_only_turn_renders_chatml_without_audio(tok: object) -> None:
+    """A no-audio conversation renders plain ChatML and no audio tokens."""
+    turns = [
+        Turn("system", "You are helpful."),
+        Turn("user", "Hello"),
+        Turn("assistant", "Hi"),
+        Turn("user", "How are you?"),
+    ]
+    prompt, clips = render_prompt(turns, SPEC, tok)
+    assert clips == []
+    assert "<|audio|>" not in prompt
+    assert prompt == (
+        "<|im_start|>system\nYou are helpful.<|im_end|>\n"
+        "<|im_start|>user\nHello<|im_end|>\n"
+        "<|im_start|>assistant\nHi<|im_end|>\n"
+        "<|im_start|>user\nHow are you?<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+@needs_proc
 def test_processor_receives_audio_in_order(tok: object, proc: object) -> None:
     """The processor gets audio=[[A, B]] for turns 1 and 3, in order."""
     turns = [
@@ -371,6 +392,34 @@ def _text_only_backend(model: object) -> MELTBackend:
     )
 
 
+def test_generate_text_only_sends_no_audio_features() -> None:
+    """generate() on a no-audio turn passes no audio features to the model."""
+    from types import SimpleNamespace
+
+    import torch
+
+    seen: dict = {}
+
+    class FakeModel:
+        """Fake model capturing the kwargs generate() passes to it."""
+
+        dtype = torch.float32
+        config = SimpleNamespace(audio_token_id=128000)
+
+        def generate(self, **kwargs):
+            """Record generate kwargs and return canned token ids."""
+            seen.update(kwargs)
+            return torch.tensor([[104, 105]])
+
+    backend = _text_only_backend(FakeModel())
+    chunks = list(
+        backend.generate([Turn("user", "Hello")], GenerationParams(max_new_tokens=8, num_beams=2))
+    )
+    assert chunks == ["hi"]
+    assert seen["input_features"] is None
+    assert seen["features_attention_mask"] is None
+
+
 def test_generate_streamed_yields_cumulative_text() -> None:
     """The streamed path yields cumulative text from the streamer thread."""
     from types import SimpleNamespace
@@ -467,6 +516,23 @@ def test_generate_overflow_index_error_converts_to_clear_hint() -> None:
 
 
 # --- opt-in CPU integration -------------------------------------------------
+
+
+@pytest.mark.skipif(
+    os.environ.get("MELTCHAT_CPU_MODEL") != "1",
+    reason="set MELTCHAT_CPU_MODEL=1 to run the CPU model integration test",
+)
+def test_cpu_integration_generate_text_only() -> None:
+    """Load Fondue on CPU and generate a short text-only reply."""
+    profile = load_profile(FONDUE_PROFILE, None)
+    profile = apply_overrides(profile, {"device": "cpu", "dtype": "float32", "attn_implementation": "sdpa"})
+    backend = _load(profile)
+    chunks = list(
+        backend.generate([Turn("user", "Hello, how are you?")], GenerationParams(max_new_tokens=8))
+    )
+    assert chunks and chunks[-1].strip()
+    for prev, cur in itertools.pairwise(chunks):
+        assert cur.startswith(prev)
 
 
 @pytest.mark.skipif(
