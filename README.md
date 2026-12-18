@@ -45,9 +45,16 @@ copy it first and point `uv venv --python <copied python3.12>` at the copy.)
 
 ### Packages: the torch wheel workaround, and flash-attn
 
-The installed set (verified 2026-12-16): torch 2.9.1+cu126, transformers
-5.16.1, flash-attn 2.8.3, gradio 6.33.1, einops 0.8.2, soundfile, soxr, numpy,
-PyYAML; `melt-chat` itself installed editable (`.[melt,dev]`).
+The installed set (verified 2026-12-17, after adding `pyarrow`): torch
+2.9.1+cu126, transformers 5.16.1, flash-attn 2.8.3, gradio 6.33.1, einops
+0.8.2, soundfile, soxr, numpy, PyYAML, pyarrow; `melt-chat` itself installed
+editable (`.[melt,dev]`).
+
+An existing venv that predates `pyarrow` is updated with:
+
+```bash
+VIRTUAL_ENV=/mnt/scratch-artemis/giuseppe/venvs/melt-chat UV_CACHE_DIR=/mnt/scratch-artemis/giuseppe/.cache/uv uv pip install pyarrow
+```
 
 Known-good install, in order. First create the venv and relocate its base
 Python onto scratch as shown above (`uv venv --python 3.12.9
@@ -114,6 +121,31 @@ ffmpeg such uploads are rejected with a visible message naming the file —
 audio is never silently dropped. Microphone recordings arrive as PCM WAV from
 Gradio and decode without ffmpeg.
 
+## Profiles and text-only use
+
+A profile YAML under `configs/models/` names a checkpoint worth keeping a
+name for. Two Fondue profiles are kept:
+
+- `configs/models/fondue-55167.yaml` — the original Fondue checkpoint.
+- `configs/models/fondue-anneal-synth-67000.yaml` — the annealed checkpoint
+  (`fondue-anneal-keep/checkpoint-67000`).
+
+Run either by pointing `--config` at it, e.g.:
+
+```bash
+python -m meltchat --config configs/models/fondue-anneal-synth-67000.yaml
+```
+
+(as with any profile, add `--host 0.0.0.0` inside a SLURM job — see below.)
+
+Text-only use needs no special mode: just type a message with no attached
+audio and send it. The same ChatML prompt is rendered, with no `<|audio|>`
+token, and no audio features are passed to the model. The full model is still
+loaded — there is no lightweight text-only path — and Fondue free-form chat
+is out of distribution for these checkpoints: they were trained for
+transcription/translation, so expect that task behaviour rather than a
+general chatbot.
+
 ## Run inside an allocation
 
 GPU work goes through SLURM, never a bare command on a login shell. A typical
@@ -172,6 +204,57 @@ Logs land in the same scratch log dir (`meltchat-smoke-%j.log`); create it once
 with `mkdir -p /mnt/scratch-artemis/giuseppe/melt-chat/logs` if absent
 (`submit.sh` creates it; the smoke job's log is opened by SLURM before the
 script runs, so the directory must already exist).
+
+## Local Shar segments
+
+The chat UI has a right-hand "Local audio segments" side panel for sampling
+real clips from the local Shar tree. It contains:
+
+- a **Dataset** dropdown starting at `Any dataset` plus every discovered
+  dataset (only datasets with usable leaves appear). Currently 10 of the 11
+  families with mirrored ASR parquet appear; `instructs2s200k` is excluded
+  because its cuts shards are gz-only, with no indexed plain Shar leaf;
+- a **Load random segment** button;
+- an audio player previewing the loaded clip;
+- a metadata block showing dataset, language, split, duration, cut id, the
+  ASR model, its WER/CER, and the reference transcript.
+
+Loading a segment attaches its WAV to the message box as an unsent file: any
+text you already typed is preserved, and an earlier unsent attachment is
+replaced rather than accumulated. A typical multi-turn session:
+
+1. Load a clip, type "Transcribe this into English", send.
+2. Load a second clip, type "Now translate this other one into Italian", send.
+
+The first turn's clip stays in the conversation history and is re-sent on the
+second turn, in order, alongside the new one.
+
+Sampling only considers rows that are `asr_status == "scored"`, have a
+non-null WER or CER, a non-empty reference transcript, and a duration within
+the model's per-clip limit (`max_audio_seconds`, read from the feature
+extractor). Only indexed, uncompressed Shar leaves are used — the three
+gz-only leaves have no `.idx` sidecar and are excluded. The cut id in the
+stats/ASR parquet rows is verified against the Shar cut manifest before the
+recording is extracted; on any mismatch or decode failure a visible error is
+shown instead of a reply.
+
+Roots (all on scratch, none under `$HOME`):
+
+- Shar leaves: `/mnt/scratch-nyx/giuseppe/melt/melt-data/shar`
+  (override with `MELTCHAT_SHAR_ROOT`)
+- Stats parquet: `/mnt/scratch-nyx/giuseppe/melt/melt-data/shar-stats`
+  (override with `MELTCHAT_SHAR_STATS_ROOT`)
+- ASR/WER parquet: `/mnt/scratch-nyx/giuseppe/melt/melt-data/shar-asr-wer`
+  (override with `MELTCHAT_SHAR_ASR_ROOT`)
+
+Extracted WAVs are written to a `meltchat-segments/` directory inside
+`$GRADIO_TEMP_DIR` (set it to a scratch path; nothing is written under
+`$HOME`). No `lhotse` or `melteval` is used — the Shar reader consumes the
+`.idx` offsets directly and the stats/ASR parquet files are read one small
+row group at a time. The app works without any of the data roots: with the
+echo backend, or when no datasets are discovered, the side panel shows a
+hint ("No local segment data is available.") and loading a segment reports a
+visible error rather than breaking the chat.
 
 ## Tunnel, and sharing with colleagues
 
@@ -242,5 +325,19 @@ PYTHONPATH=/mnt/scratch-artemis/giuseppe/melt-proj-src/training-main \
 `PYTHONPATH` above is only so the MELT-backend tests can import `melt` on CPU;
 the infra tests (`tests/test_infra.py`) cover `bash -n` on every script, the
 `submit.sh --dry-run` command, the site file's scratch paths, and the smoke
-script against the echo backend. GPU checks run only via SLURM on artemis —
-never directly.
+script against the echo backend. The MELT-backend suite also includes real
+Fondue tokenizer tests (they run, not skip, when the processor directory is
+present) that check text-only turns render as plain ChatML with no
+`<|audio|>` token and that `generate()` passes no audio features.
+
+Loading an actual checkpoint on CPU is opt-in and runs only with
+`MELTCHAT_CPU_MODEL=1`:
+
+```bash
+MELTCHAT_CPU_MODEL=1 PYTHONPATH=/mnt/scratch-artemis/giuseppe/melt-proj-src/training-main \
+  /mnt/scratch-artemis/giuseppe/venvs/melt-chat/bin/python \
+  -m pytest tests/test_melt_backend.py -q -k "cpu_integration_generate"
+```
+
+That covers both the audio and text-only CPU integration tests (CPU only,
+never a GPU). GPU checks still run only via SLURM on artemis — never directly.

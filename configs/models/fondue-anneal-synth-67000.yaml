@@ -1,0 +1,6 @@
+backend: melt
+checkpoint: /mnt/scratch-nyx/giuseppe/fondue-anneal-keep/checkpoint-67000
+processor: /mnt/scratch-nyx/giuseppe/melt/outputs-fondue/Fondue/processor
+format_config: /mnt/scratch-nyx/giuseppe/melt/outputs-fondue/Fondue/eval_format.yaml
+dtype: bfloat16
+attn_implementation: flash_attention_2

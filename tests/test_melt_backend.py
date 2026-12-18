@@ -148,6 +148,27 @@ def test_no_chat_template_uses_last_user_turn_only(tok: object) -> None:
 
 
 @needs_proc
+def test_text_only_turn_renders_chatml_without_audio(tok: object) -> None:
+    """A no-audio conversation renders plain ChatML and no audio tokens."""
+    turns = [
+        Turn("system", "You are helpful."),
+        Turn("user", "Hello"),
+        Turn("assistant", "Hi"),
+        Turn("user", "How are you?"),
+    ]
+    prompt, clips = render_prompt(turns, SPEC, tok)
+    assert clips == []
+    assert "<|audio|>" not in prompt
+    assert prompt == (
+        "<|im_start|>system\nYou are helpful.<|im_end|>\n"
+        "<|im_start|>user\nHello<|im_end|>\n"
+        "<|im_start|>assistant\nHi<|im_end|>\n"
+        "<|im_start|>user\nHow are you?<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+@needs_proc
 def test_processor_receives_audio_in_order(tok: object, proc: object) -> None:
     """The processor gets audio=[[A, B]] for turns 1 and 3, in order."""
     turns = [
@@ -371,6 +392,34 @@ def _text_only_backend(model: object) -> MELTBackend:
     )
 
 
+def test_generate_text_only_sends_no_audio_features() -> None:
+    """generate() on a no-audio turn passes no audio features to the model."""
+    from types import SimpleNamespace
+
+    import torch
+
+    seen: dict = {}
+
+    class FakeModel:
+        """Fake model capturing the kwargs generate() passes to it."""
+
+        dtype = torch.float32
+        config = SimpleNamespace(audio_token_id=128000)
+
+        def generate(self, **kwargs):
+            """Record generate kwargs and return canned token ids."""
+            seen.update(kwargs)
+            return torch.tensor([[104, 105]])
+
+    backend = _text_only_backend(FakeModel())
+    chunks = list(
+        backend.generate([Turn("user", "Hello")], GenerationParams(max_new_tokens=8, num_beams=2))
+    )
+    assert chunks == ["hi"]
+    assert seen["input_features"] is None
+    assert seen["features_attention_mask"] is None
+
+
 def test_generate_streamed_yields_cumulative_text() -> None:
     """The streamed path yields cumulative text from the streamer thread."""
     from types import SimpleNamespace
@@ -473,6 +522,23 @@ def test_generate_overflow_index_error_converts_to_clear_hint() -> None:
     os.environ.get("MELTCHAT_CPU_MODEL") != "1",
     reason="set MELTCHAT_CPU_MODEL=1 to run the CPU model integration test",
 )
+def test_cpu_integration_generate_text_only() -> None:
+    """Load Fondue on CPU and generate a short text-only reply."""
+    profile = load_profile(FONDUE_PROFILE, None)
+    profile = apply_overrides(profile, {"device": "cpu", "dtype": "float32", "attn_implementation": "sdpa"})
+    backend = _load(profile)
+    chunks = list(
+        backend.generate([Turn("user", "Hello, how are you?")], GenerationParams(max_new_tokens=8))
+    )
+    assert chunks and chunks[-1].strip()
+    for prev, cur in itertools.pairwise(chunks):
+        assert cur.startswith(prev)
+
+
+@pytest.mark.skipif(
+    os.environ.get("MELTCHAT_CPU_MODEL") != "1",
+    reason="set MELTCHAT_CPU_MODEL=1 to run the CPU model integration test",
+)
 def test_cpu_integration_generate() -> None:
     """Load Fondue on CPU and generate a short reply to a 2 s tone."""
     profile = load_profile(FONDUE_PROFILE, None)
@@ -499,3 +565,165 @@ def _load(profile: dict) -> MELTBackend:
     backend = load_backend("melt", profile)
     assert isinstance(backend, MELTBackend)
     return backend
+
+
+def test_generate_multiple_audio_clips_encodes_each_clip_and_merges_them() -> None:
+    """Multiple clips are encoded separately with per-clip lengths and merged before generation."""
+    from types import SimpleNamespace
+
+    import torch
+
+    clip_a = np.zeros(160, dtype=np.float32)
+    clip_b = np.ones(160, dtype=np.float32)
+    audio_token_id = 128000
+    seen: dict[str, object] = {"encoded": []}
+
+    class FakeStack:
+        """Fake audio stack reporting a small output shape/mask."""
+
+        def _get_output_features_shape(self, input_features, features_attention_mask=None):
+            """Return a small shape/mask for the pre-generation length check."""
+            return (1, 4, 4), torch.ones((1, 4), dtype=torch.long)
+
+    class FakeModel:
+        """Fake model with audio encoding, merging and generation hooks."""
+
+        dtype = torch.float32
+        config = SimpleNamespace(audio_token_id=audio_token_id)
+        audio_stack = FakeStack()
+
+        def _get_audio_embeddings(
+            self,
+            input_features,
+            features_attention_mask,
+            output_attentions=False,
+            output_hidden_states=False,
+            return_dict=True,
+            **kwargs: object,
+        ):
+            """Encode one clip, tagging hidden states with its feature value."""
+            value = float(input_features[0, 0, 0].item())
+            seen["encoded"].append(value)  # type: ignore[union-attr]
+            hidden = torch.full((1, 2, 4), value)
+            mask = torch.ones((1, 2), dtype=torch.long)
+            lengths = torch.tensor([[2]], dtype=torch.long)
+            return hidden, mask, lengths, None
+
+        def _get_text_embeddings(self, input_ids):
+            """Return zero text embeddings of the right shape."""
+            return torch.zeros((1, input_ids.shape[1], 4))
+
+        def _merge_embeddings(self, **kwargs: object):
+            """Record the merge inputs and return merged embeds/mask."""
+            seen["merge"] = kwargs
+            ids = kwargs["input_ids"]
+            lengths = kwargs["audio_lengths"]
+            total = ids.shape[1] + int(lengths.sum().item())
+            return torch.ones((1, total, 4)), torch.ones((1, total), dtype=torch.long), None
+
+        def generate(self, **kwargs: object):
+            """Record generation kwargs and return canned ids."""
+            seen["generate"] = kwargs
+            return torch.tensor([[104, 105]])
+
+    class FakeProcessor:
+        """Fake processor distinguishing the full prompt from one-clip calls."""
+
+        tokenizer = _FakeTokenizer()
+
+        def __call__(self, text=None, audio=None, sampling_rate=None, return_tensors=None):
+            """Return full-prompt inputs or per-clip audio features."""
+            if text == [SPEC.audio_token]:
+                clip = audio[0][0]
+                value = 1.0 if clip is clip_a else 2.0
+                return {
+                    "input_ids": torch.tensor([[audio_token_id]]),
+                    "attention_mask": torch.ones((1, 1), dtype=torch.long),
+                    "input_features": torch.full((1, 2, 4), value),
+                    "features_attention_mask": torch.ones((1, 2), dtype=torch.long),
+                }
+            assert audio is not None and len(audio) == 1
+            assert audio[0][0] is clip_a and audio[0][1] is clip_b
+            return {
+                "input_ids": torch.tensor([[1, audio_token_id, 2, audio_token_id, 3]]),
+                "attention_mask": torch.ones((1, 5), dtype=torch.long),
+                "input_features": torch.zeros((1, 4, 4)),
+                "features_attention_mask": torch.ones((1, 4), dtype=torch.long),
+            }
+
+        def batch_decode(self, generated, skip_special_tokens=True):
+            """Return the canned beam-search reply."""
+            return ["ok"]
+
+    backend = _unloaded_backend(
+        profile={},
+        checkpoint="ckpt",
+        device="cpu",
+        dtype="float32",
+        format_spec=SPEC,
+        sampling_rate=16000,
+        max_audio_seconds=30.0,
+        model=FakeModel(),
+        processor=FakeProcessor(),
+        _max_position_embeddings=64,
+    )
+    turns = [
+        Turn("user", "Transcribe:", [clip_a]),
+        Turn("assistant", "hello"),
+        Turn("user", "And this one?", [clip_b]),
+    ]
+    chunks = list(backend.generate(turns, GenerationParams(max_new_tokens=4, num_beams=2)))
+    assert chunks == ["ok"]
+    assert seen["encoded"] == [1.0, 2.0]
+    merge = seen["merge"]
+    assert merge["audio_lengths"].tolist() == [[2, 2]]
+    assert merge["encoder_hidden_states"][0, 0, 0].item() == 1.0
+    assert merge["encoder_hidden_states"][0, 2, 0].item() == 2.0
+    assert merge["attention_mask"].shape == (1, 5)
+    generate = seen["generate"]
+    assert "inputs_embeds" in generate
+    assert generate.get("input_features") is None
+    assert generate["attention_mask"].shape == (1, 9)
+
+
+def test_generate_unrelated_bounds_index_error_propagates() -> None:
+    """A shape/indexing IndexError is not mislabeled as a context overflow."""
+    from types import SimpleNamespace
+
+    import torch
+
+    class FakeShapeErrorModel:
+        """Fake model raising a dimension-bound indexing error."""
+
+        dtype = torch.float32
+        config = SimpleNamespace(audio_token_id=128000)
+
+        def generate(self, **kwargs: object):
+            """Raise a shape error whose wording contains 'out of bounds'."""
+            raise IndexError("index 1 is out of bounds for dimension 1 with size 1")
+
+    backend = _text_only_backend(FakeShapeErrorModel())
+    with pytest.raises(IndexError, match="out of bounds"):
+        list(backend.generate([Turn("user", "hi")], GenerationParams(max_new_tokens=4, num_beams=2)))
+
+
+@pytest.mark.skipif(
+    os.environ.get("MELTCHAT_CPU_MODEL") != "1",
+    reason="set MELTCHAT_CPU_MODEL=1 to run the CPU model integration test",
+)
+def test_cpu_integration_generate_multi_turn_audio() -> None:
+    """Load Fondue on CPU and generate a reply for a two-turn audio conversation."""
+    profile = load_profile(FONDUE_PROFILE, None)
+    profile = apply_overrides(profile, {"device": "cpu", "dtype": "float32", "attn_implementation": "sdpa"})
+    backend = _load(profile)
+    tone_a = (0.1 * np.sin(2 * np.pi * 440 * np.arange(8000) / 16000)).astype(np.float32)
+    tone_b = (0.1 * np.sin(2 * np.pi * 660 * np.arange(4000) / 16000)).astype(np.float32)
+    turns = [
+        Turn("user", "Transcribe the following English audio:", [tone_a]),
+        Turn("assistant", "hello"),
+        Turn("user", "And this one?", [tone_b]),
+    ]
+    chunks = list(backend.generate(turns, GenerationParams(max_new_tokens=4)))
+    assert chunks and chunks[-1].strip()
+    for prev, cur in itertools.pairwise(chunks):
+        assert cur.startswith(prev)

@@ -25,12 +25,16 @@ Gradio 6.33 notes (checked against the installed package):
 
 import math
 from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import gradio as gr
+from gradio.events import Dependency
+from gradio.utils import get_upload_folder
 
 from meltchat.backends.base import Backend, BackendInputError
 from meltchat.conversation import GenerationParams
 from meltchat.history import history_to_turns
+from meltchat.segments import Segment, SegmentError, SegmentLibrary
 
 
 def _seed_or_none(seed: float | str | None) -> int | None:
@@ -117,13 +121,111 @@ def make_respond(backend: Backend) -> Callable:
     return respond
 
 
-def build_app(backend: Backend, defaults: GenerationParams) -> gr.ChatInterface:
+def _percent(value: float | None) -> str:
+    """Render an error ratio as a percentage, or an em dash when it is absent."""
+    return "—" if value is None else f"{value * 100:.1f}%"
+
+
+def _metadata_markdown(segment: Segment) -> str:
+    """Render one segment's metadata as a short Markdown block."""
+    return (
+        f"Dataset: {segment.dataset} | Language: {segment.language} | Split: {segment.split}\n\n"
+        f"Duration: {segment.duration_sec:.2f} s | Cut ID: {segment.cut_id}\n\n"
+        f"ASR `{segment.asr_model}` | WER {_percent(segment.wer)} | CER {_percent(segment.cer)}\n\n"
+        f"Reference: {segment.reference}"
+    )
+
+
+def make_segment_loader(
+    backend: Backend, segments: SegmentLibrary, temp_dir: str | Path
+) -> Callable[[str, object], tuple[dict[str, object], str, str]]:
+    """Build the side-panel handler that loads a random segment and attaches its WAV.
+
+    The handler takes ``(dataset_value, current_textbox_value)``. It maps an
+    empty or "Any dataset" choice to no dataset filter, asks ``segments`` for an
+    eligible clip at the backend's sampling rate and per-clip limit, keeps any
+    text already typed in the message box, and replaces its unsent files with
+    the loaded clip. ``SegmentError`` is surfaced as ``gr.Error``. The three
+    returned values update the message box, the audio player and the metadata
+    panel, in that order.
+    """
+
+    def load_segment(dataset_value: str, current: object) -> tuple[dict[str, object], str, str]:
+        """Load one segment; see ``make_segment_loader`` for the contract."""
+        dataset = None if dataset_value in ("", None, "Any dataset") else dataset_value
+        try:
+            loaded = segments.load(
+                dataset,
+                temp_dir,
+                sampling_rate=backend.sampling_rate,
+                max_seconds=backend.max_audio_seconds,
+            )
+        except SegmentError as e:
+            raise gr.Error(str(e)) from e
+
+        if isinstance(current, dict):
+            text = str(current.get("text") or "")
+        elif isinstance(current, str):
+            text = current
+        else:
+            text = ""
+        wav_path = str(loaded.wav_path)
+        return (
+            {"text": text, "files": [wav_path]},
+            wav_path,
+            _metadata_markdown(loaded.segment),
+        )
+
+    return load_segment
+
+
+def _restore_textbox_after_error() -> dict[str, object]:
+    """Return an update restoring the editable message box and submit button."""
+    return gr.update(interactive=True, submit_btn=True, stop_btn=False)
+
+
+def _add_submit_error_recovery(ui: gr.ChatInterface) -> None:
+    """Re-enable the message box when a ChatInterface submit turn fails.
+
+    ``ChatInterface`` clears its textbox (``interactive=False``) and swaps the
+    submit button for the stop button before calling the chat function; its
+    success chain re-enables the box only when the call completes without
+    raising. A visible ``gr.Error`` (for example an over-long clip or a
+    backend refusal) therefore leaves the composer disabled. Every chat submit
+    dependency gets a failure listener that restores the editable box. Must be
+    called inside the ``ui`` Blocks context.
+    """
+    for dep_id, block_fn in list(ui.fns.items()):
+        if getattr(block_fn.fn, "__name__", "") != "_submit_fn":
+            continue
+        Dependency(ui.textbox, {}, dep_id, None).failure(
+            _restore_textbox_after_error,
+            None,
+            [ui.textbox],
+            api_visibility="undocumented",
+            show_progress="hidden",
+            queue=False,
+        )
+
+
+def build_app(
+    backend: Backend, defaults: GenerationParams, segments: SegmentLibrary | None = None
+) -> gr.ChatInterface:
     """Build the chat UI for ``backend`` with ``defaults`` as the initial settings.
 
     The message box takes microphone recordings and audio uploads; the
     backend's preset prompts appear as labelled examples that fill the box
-    without submitting; generation settings live in an open accordion.
+    without submitting; generation settings live in an open accordion. A
+    right-hand side panel offers to load a random local segment and attach its
+    clip to the unsent message. ``segments`` defaults to a library using the
+    standard data roots.
     """
+    segments = segments or SegmentLibrary()
+    dataset_choices = ["Any dataset", *segments.datasets()]
+    # get_upload_folder() honours GRADIO_TEMP_DIR when set and otherwise returns
+    # Gradio's own upload folder, so staged WAVs are always served by the app.
+    temp_dir = Path(get_upload_folder()) / "meltchat-segments"
+
     presets = backend.presets()
     description = backend.describe()
     notice = backend.notice()
@@ -142,7 +244,7 @@ def build_app(backend: Backend, defaults: GenerationParams) -> gr.ChatInterface:
         gr.Number(value=defaults.seed, label="seed", precision=0),
     ]
 
-    return gr.ChatInterface(
+    ui = gr.ChatInterface(
         fn=make_respond(backend),
         multimodal=True,
         textbox=gr.MultimodalTextbox(sources=["microphone", "upload"], file_types=["audio"]),
@@ -156,3 +258,23 @@ def build_app(backend: Backend, defaults: GenerationParams) -> gr.ChatInterface:
         description=description,
         api_name="chat",
     )
+
+    with ui:
+        with gr.Sidebar(label="Local audio segments", open=True, position="right"):
+            dataset_dd = gr.Dropdown(choices=dataset_choices, value="Any dataset", label="Dataset")
+            load_btn = gr.Button("Load random segment")
+            segment_audio = gr.Audio(label="Segment audio", type="filepath", interactive=False)
+            segment_meta = gr.Markdown(
+                "No local segment data is available."
+                if len(dataset_choices) == 1
+                else "Load a random local Shar segment to preview it here."
+            )
+        load_btn.click(
+            make_segment_loader(backend, segments, temp_dir),
+            inputs=[dataset_dd, ui.textbox],
+            outputs=[ui.textbox, segment_audio, segment_meta],
+            api_name="load_random",
+        )
+        _add_submit_error_recovery(ui)
+
+    return ui
